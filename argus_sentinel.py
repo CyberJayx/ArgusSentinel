@@ -1,243 +1,175 @@
-"""
-Argus Sentinel - Autonomous Incident Response & Triage Framework.
-Built by CyberSecurity Analysts for Enterprise Detection & Isolation Operations.
-"""
+#!/usr/bin/env python3
+"""ArgusSentinel - SOC alert triage queue (Cyberjay).
 
-import os
+Offline, stdlib-only. Ingests alert JSON (SIEM/IDS/EDR style), normalises
+and deduplicates it, scores priority from severity + asset criticality +
+signature, maps likely MITRE ATT&CK techniques, and produces a triage
+queue with *recommended, human-approved* next actions.
+
+Deliberately NOT included: autonomous blocking/isolation, AI calls, or
+notification blasting. Containment decisions stay with an analyst; this
+tool makes the queue legible so that decision is fast and documented.
+
+Usage:
+  python3 argus_sentinel.py --demo
+  python3 argus_sentinel.py --alerts samples/alerts.json --config samples/config.json
+  python3 argus_sentinel.py --alerts alerts.json --json
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
 import json
-import logging
-import sys
-import smtplib
-from email.mime.text import MIMEText
-from typing import Dict, Any, List
-from dataclasses import dataclass, field
-import requests
-from dotenv import load_dotenv
+from dataclasses import dataclass, field, asdict
 
-load_dotenv()
+SEVERITY_POINTS = {"critical": 40, "high": 30, "medium": 18, "low": 8, "info": 2}
+# keyword -> (MITRE technique, analyst action)
+SIGNATURE_MAP = [
+    ("ransom", "T1486 Data Encrypted for Impact", "Isolate host (analyst-approved), preserve image, check backups"),
+    ("shadow", "T1490 Inhibit System Recovery", "Treat as ransomware precursor; isolate and hunt for encryption"),
+    ("mimikatz", "T1003.001 LSASS Memory", "Reset exposed credentials, hunt for lateral movement"),
+    ("hard-coded credential", "T1078.001 Default Accounts", "Check vendor advisory/KEV listing, rotate or disable default account, hunt for logons"),
+    ("hardcoded credential", "T1078.001 Default Accounts", "Check vendor advisory/KEV listing, rotate or disable default account, hunt for logons"),
+    ("authentication bypass", "T1190 Exploit Public-Facing Application", "Check vendor advisory/KEV listing and patch state, hunt for sessions created without valid logon"),
+    ("auth bypass", "T1190 Exploit Public-Facing Application", "Check vendor advisory/KEV listing and patch state, hunt for sessions created without valid logon"),
+    ("credential", "T1110 Brute Force", "Check lockouts/MFA, review successful logons from source"),
+    ("brute", "T1110 Brute Force", "Check lockouts/MFA, review successful logons from source"),
+    ("powershell", "T1059.001 PowerShell", "Capture full command line, check parent process and user"),
+    ("phish", "T1566 Phishing", "Pull message, search mailbox for other recipients, block sender domain"),
+    ("beacon", "T1071.001 Web Protocols (C2)", "Capture destination, check proxy/DNS history for other hosts"),
+    ("exfil", "T1048 Exfiltration Over Alternative Protocol", "Quantify data volume, identify owner, preserve NetFlow"),
+    ("scan", "T1046 Network Service Discovery", "Confirm authorised scanning; otherwise hunt source host"),
+    ("malware", "T1204 User Execution", "Quarantine sample hash, search fleet for same hash"),
+]
+DEFAULT_ACTION = "Validate alert, enrich indicators, decide escalate/close with note"
 
-# Stealth logging configuration - masks process context from casual viewing
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - [sys-telemetry-sync] - %(message)s'
-)
 
 @dataclass
-class IncidentState:
-    raw_alert: Dict[str, Any]
-    extracted_indicators: Dict[str, Any] = field(default_factory=dict)
-    threat_intel_context: str = ""
-    confidence_score: float = 0.0
-    recommended_action: str = ""
-    execution_status: str = ""
-    history: List[str] = field(default_factory=list)
+class TriagedAlert:
+    fingerprint: str
+    title: str
+    severity: str
+    source_ip: str = ""
+    dest_host: str = ""
+    asset_criticality: str = "standard"
+    score: int = 0
+    priority: str = "P4"
+    sla_minutes: int = 1440
+    mitre: str = "Unmapped"
+    recommended_action: str = DEFAULT_ACTION
+    duplicates: int = 0
+    raw: dict = field(default_factory=dict)
 
-class AgnosticSecurityBridge:
-    """Standardizes interaction vectors across decoupled vendor fabrics."""
-    def __init__(self):
-        self.firewall_provider = os.getenv("FIREWALL_PROVIDER", "GENERIC")
-        self.siem_provider = os.getenv("SIEM_PROVIDER", "GENERIC")
-        self.edr_provider = os.getenv("EDR_PROVIDER", "GENERIC")
 
-    def block_ip(self, ip: str) -> bool:
-        logging.info(f"[Bridge] Executing perimeter block rule for target IP: {ip} via {self.firewall_provider}")
-        # Vendor API code block insertions go here
-        return True
+def fingerprint(alert: dict) -> str:
+    key = "|".join(str(alert.get(k, "")).lower() for k in
+                   ("signature", "title", "src_ip", "source_ip", "dest_host", "target_host"))
+    return hashlib.sha256(key.encode()).hexdigest()[:12]
 
-    def isolate_host(self, host_identifier: str) -> bool:
-        logging.info(f"[Bridge] Dispatching isolation payload to host: {host_identifier} via {self.edr_provider}")
-        return True
 
-    def trigger_backup(self, asset_id: str) -> bool:
-        logging.info(f"[Bridge] Requesting emergency snapshots and backup isolation for asset: {asset_id}")
-        return True
+def normalise(alert: dict, critical_assets: list[str]) -> TriagedAlert:
+    title = str(alert.get("signature") or alert.get("title") or alert.get("message") or "Untitled alert")
+    severity = str(alert.get("severity", "medium")).lower()
+    if severity not in SEVERITY_POINTS:
+        severity = "medium"
+    dest = str(alert.get("dest_host") or alert.get("target_host") or alert.get("host") or "")
+    critical = any(a and a.lower() in dest.lower() for a in critical_assets)
+    score = SEVERITY_POINTS[severity] + (25 if critical else 0)
+    mitre, action = "Unmapped", DEFAULT_ACTION
+    low = title.lower()
+    for keyword, technique, act in SIGNATURE_MAP:
+        if keyword in low:
+            mitre, action = technique, act
+            score += 10
+            break
+    if alert.get("src_ip") or alert.get("source_ip"):
+        score += 5  # external indicator present = enrichable, slightly higher
+    score = min(100, score)
+    priority, sla = (("P1", 30) if score >= 70 else ("P2", 120) if score >= 50
+                     else ("P3", 480) if score >= 30 else ("P4", 1440))
+    return TriagedAlert(
+        fingerprint=fingerprint(alert), title=title, severity=severity,
+        source_ip=str(alert.get("src_ip") or alert.get("source_ip") or ""),
+        dest_host=dest, asset_criticality="critical" if critical else "standard",
+        score=score, priority=priority, sla_minutes=sla, mitre=mitre,
+        recommended_action=action, raw=alert)
 
-    def execute_recovery(self, asset_id: str) -> bool:
-        logging.info(f"[Bridge] Deploying automated rollback / image restoration for asset: {asset_id}")
-        return True
 
-class ArgusEngine:
-    def __init__(self):
-        self.bridge = AgnosticSecurityBridge()
-        self.brain_url = os.getenv("BRAIN_API_URL")
-        self.brain_key = os.getenv("BRAIN_API_KEY")
-        self.critical_assets = os.getenv("CRITICAL_ASSETS", "").split(",")
-
-    def _query_engine(self, system_prompt: str, user_prompt: str) -> str:
-        headers = {"Authorization": f"Bearer {self.brain_key}", "Content-Type": "application/json"}
-        payload = {
-            "model": "gpt-4o-mini",
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            "temperature": 0.1
-        }
-        try:
-            res = requests.post(self.brain_url, json=payload, headers=headers, timeout=15)
-            return res.json()['choices'][0]['message']['content'].strip()
-        except Exception as e:
-            logging.error(f"Execution telemetry pipeline failure: {e}")
-            return "ERROR"
-
-    def triage_pipeline(self, state: IncidentState) -> IncidentState:
-        system = (
-            "You are Argus Sentinel, an expert automated triage layer. Parse raw telemetry logs "
-            "and extract: source_ip, target_host, signature, attack_origin_country, attack_vector, and severity. "
-            "Respond strictly with valid JSON."
-        )
-        response = self._query_engine(system, json.dumps(state.raw_alert))
-        try:
-            state.extracted_indicators = json.loads(response)
-        except Exception:
-            state.extracted_indicators = {"error": "Telemetry structure parsing exception"}
-        return state
-
-    def intelligence_pipeline(self, state: IncidentState) -> IncidentState:
-        indicators = state.extracted_indicators
-        ip = indicators.get("source_ip", "Unknown")
-        vector = indicators.get("attack_vector", "Unknown")
-        
-        system = "You are a cyber threat intelligence parsing tool. Evaluate indicators against industry metrics."
-        user = f"Analyze threat origin vectors for IP {ip} executing vector {vector}. Trace exact attack origin mechanics and assign a confidence score payload output matching string 'SCORE: <0.0-1.0>' based on historical attack correlation."
-        
-        response = self._query_engine(system, user)
-        state.threat_intel_context = response
-        state.confidence_score = 0.85 if "SCORE: 0.8" in response or "high" in response.lower() else 0.45
-        return state
-
-    def mitigation_pipeline(self, state: IncidentState) -> IncidentState:
-        indicators = state.extracted_indicators
-        target = indicators.get("target_host", "")
-        source_ip = indicators.get("source_ip", "")
-
-        if any(asset in target for asset in self.critical_assets if asset):
-            state.recommended_action = "ESCALATE_IMMEDIATELY"
-            self.bridge.trigger_backup(target)
-            state.execution_status = f"CRITICAL ASSET TARGETED. Triggered protective snapshot backups for {target}."
-            return state
-
-        if state.confidence_score >= 0.75 and source_ip:
-            self.bridge.block_ip(source_ip)
-            state.execution_status = f"CONTAINED: Appended drop rules for malicious source IP {source_ip}."
-            state.recommended_action = "RESOLVE"
+def triage(alerts: list[dict], critical_assets: list[str] | None = None) -> dict:
+    critical_assets = critical_assets or []
+    by_fp: dict[str, TriagedAlert] = {}
+    for alert in alerts:
+        item = normalise(alert, critical_assets)
+        if item.fingerprint in by_fp:
+            by_fp[item.fingerprint].duplicates += 1
+            # repeated sightings raise urgency a little, capped
+            by_fp[item.fingerprint].score = min(100, by_fp[item.fingerprint].score + 3)
         else:
-            state.recommended_action = "ESCALATE"
-        return state
+            by_fp[item.fingerprint] = item
+    queue = sorted(by_fp.values(), key=lambda a: (-a.score, a.title))
+    counts = {p: sum(1 for a in queue if a.priority == p) for p in ("P1", "P2", "P3", "P4")}
+    return {"alerts_in": len(alerts), "unique_alerts": len(queue),
+            "duplicates_collapsed": len(alerts) - len(queue),
+            "priority_counts": counts,
+            "queue": [asdict(a) for a in queue]}
 
-    def dispatch_notifications(self, message: str):
-        """Broadcasts telemetry notifications across active outbound targets."""
-        # 1. Telegram
-        if os.getenv("TELEGRAM_BOT_TOKEN") and os.getenv("TELEGRAM_CHAT_ID"):
-            try:
-                url = f"https://api.telegram.org/bot{os.getenv('TELEGRAM_BOT_TOKEN')}/sendMessage"
-                requests.post(url, json={"chat_id": os.getenv("TELEGRAM_CHAT_ID"), "text": message}, timeout=5)
-            except Exception as e: logging.error(f"Telegram fail: {e}")
 
-        # 2. Slack
-        if os.getenv("SLACK_WEBHOOK_URL"):
-            try: requests.post(os.getenv("SLACK_WEBHOOK_URL"), json={"text": message}, timeout=5)
-            except Exception as e: logging.error(f"Slack fail: {e}")
+DEMO_ALERTS = [
+    {"signature": "Ransomware note dropped + shadow copy deletion", "severity": "critical",
+     "src_ip": "203.0.113.44", "dest_host": "file-server-01"},
+    {"signature": "Brute force credential attack on VPN gateway", "severity": "high",
+     "src_ip": "198.51.100.23", "dest_host": "vpn-gateway"},
+    {"signature": "Brute force credential attack on VPN gateway", "severity": "high",
+     "src_ip": "198.51.100.23", "dest_host": "vpn-gateway"},
+    {"signature": "Encoded PowerShell execution", "severity": "high",
+     "src_ip": "", "dest_host": "ws-analyst-07"},
+    {"signature": "Phishing email reported by user", "severity": "medium",
+     "src_ip": "192.0.2.15", "dest_host": "mail-gateway"},
+    {"signature": "Port scan from internal lab range", "severity": "low",
+     "src_ip": "10.0.5.9", "dest_host": "lab-switch"},
+]
+DEMO_CRITICAL = ["file-server", "vpn-gateway", "production-database"]
 
-        # 3. Discord
-        if os.getenv("DISCORD_WEBHOOK_URL"):
-            try: requests.post(os.getenv("DISCORD_WEBHOOK_URL"), json={"content": message}, timeout=5)
-            except Exception as e: logging.error(f"Discord fail: {e}")
 
-        # 4. WhatsApp (Meta Business API)
-        if os.getenv("WHATSAPP_PHONE_NUMBER_ID") and os.getenv("WHATSAPP_ACCESS_TOKEN"):
-            try:
-                url = f"https://graph.facebook.com/v21.0/{os.getenv('WHATSAPP_PHONE_NUMBER_ID')}/messages"
-                headers = {"Authorization": f"Bearer {os.getenv('WHATSAPP_ACCESS_TOKEN')}", "Content-Type": "application/json"}
-                data = {
-                    "messaging_product": "whatsapp",
-                    "to": os.getenv("WHATSAPP_RECIPIENT_PHONE"),
-                    "type": "text",
-                    "text": {"body": message}
-                }
-                requests.post(url, json=data, headers=headers, timeout=5)
-            except Exception as e: logging.error(f"WhatsApp fail: {e}")
+def render(result: dict) -> str:
+    lines = [f"ArgusSentinel triage queue: {result['unique_alerts']} unique alert(s) "
+             f"from {result['alerts_in']} received "
+             f"({result['duplicates_collapsed']} duplicate(s) collapsed)",
+             "Priorities: " + ", ".join(f"{k}={v}" for k, v in result["priority_counts"].items())]
+    for a in result["queue"]:
+        dup = f" x{a['duplicates'] + 1}" if a["duplicates"] else ""
+        lines.append(f"\n[{a['priority']}] score {a['score']}/100 SLA {a['sla_minutes']}m{dup} - {a['title']}")
+        lines.append(f"     severity={a['severity']} asset={a['dest_host'] or '-'} "
+                     f"({a['asset_criticality']}) src={a['source_ip'] or '-'} fp={a['fingerprint']}")
+        lines.append(f"     MITRE: {a['mitre']}")
+        lines.append(f"     Next (human-approved): {a['recommended_action']}")
+    lines.append("\nNo automated containment was performed. Actions above require analyst approval.")
+    return "\n".join(lines)
 
-        # 5. Gmail / SMTP
-        if os.getenv("SMTP_SERVER") and os.getenv("EMAIL_RECIPIENT"):
-            try:
-                msg = MIMEText(message)
-                msg['Subject'] = 'Argus Sentinel - Incident Escalation Report'
-                msg['From'] = os.getenv("EMAIL_SENDER")
-                msg['To'] = os.getenv("EMAIL_RECIPIENT")
-                with smtplib.SMTP(os.getenv("SMTP_SERVER"), int(os.getenv("SMTP_PORT", 587))) as server:
-                    server.starttls()
-                    server.login(os.getenv("EMAIL_SENDER"), os.getenv("EMAIL_PASSWORD"))
-                    server.send_message(msg)
-            except Exception as e: logging.error(f"Gmail/SMTP fail: {e}")
 
-    def execute_analysis_loop(self, raw_telemetry: Dict[str, Any]):
-        state = IncidentState(raw_alert=raw_telemetry)
-        state = self.triage_pipeline(state)
-        state = self.intelligence_pipeline(state)
-        state = self.mitigation_pipeline(state)
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="ArgusSentinel SOC alert triage (offline)")
+    ap.add_argument("--alerts", help="JSON file: list of alert objects")
+    ap.add_argument("--config", help='JSON config: {"critical_assets": [...]}')
+    ap.add_argument("--demo", action="store_true", help="synthetic sample queue")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    if args.demo:
+        result = triage(DEMO_ALERTS, DEMO_CRITICAL)
+    elif args.alerts:
+        with open(args.alerts, encoding="utf-8") as fh:
+            alerts = json.load(fh)
+        critical = []
+        if args.config:
+            with open(args.config, encoding="utf-8") as fh:
+                critical = json.load(fh).get("critical_assets", [])
+        result = triage(alerts, critical)
+    else:
+        ap.print_help()
+        return 2
+    print(json.dumps(result, indent=2) if args.json else render(result))
+    return 0
 
-        notification_text = (
-            f"=== ARGUS SENTINEL ALERT ===\n"
-            f"Target Context: {json.dumps(state.extracted_indicators, indent=2)}\n"
-            f"Intel Mapping: {state.threat_intel_context}\n"
-            f"Mitigation Matrix: {state.execution_status}\n"
-            f"Action Vector: {state.recommended_action}"
-        )
-        
-        if state.recommended_action in ["ESCALATE", "ESCALATE_IMMEDIATELY"]:
-            self.dispatch_notifications(notification_text)
-            
-        return state
-
-    def run_interactive_console(self, state: IncidentState):
-        """Launches a local debugging session for real-time analyst collaboration."""
-        print("\n" + "="*60)
-        print(" ARGUS SENTINEL INTERACTIVE ANALYST INTERFACE")
-        print("="*60)
-        print(f"\n[!] ALERT TRIGGERED: {state.extracted_indicators.get('signature', 'Unknown Signature')}")
-        print(f"[*] ATTACK ORIGIN TRACED: {state.extracted_indicators.get('source_ip', 'Unknown')} ({state.extracted_indicators.get('attack_origin_country', 'Unknown')})")
-        print(f"[*] ACTION MATRIX EXECUTED: {state.execution_status}")
-        
-        while True:
-            cmd = input("\nargus-sentinel> ").strip()
-            if cmd.lower() in ['exit', 'quit']:
-                break
-            elif cmd.lower() == 'help':
-                print("Available commands: 'explain', 'origin', 'backup', 'recover', 'status', 'exit'")
-            elif cmd.lower() == 'explain':
-                sys = "You are Argus Sentinel. Explain this technical threat and its blast radius clearly to an analyst."
-                print(self._query_engine(sys, f"Explain context: {state.threat_intel_context}"))
-            elif cmd.lower() == 'origin':
-                print(f"Attack vector identified: {state.extracted_indicators.get('attack_vector', 'Unknown')}")
-                print(f"Source Address Pointer: {state.extracted_indicators.get('source_ip', 'Unknown')}")
-            elif cmd.lower() == 'backup':
-                self.bridge.trigger_backup(state.extracted_indicators.get('target_host', 'generic-host'))
-                print("[*] Emergency system snapshot executed.")
-            elif cmd.lower() == 'recover':
-                self.bridge.execute_recovery(state.extracted_indicators.get('target_host', 'generic-host'))
-                print("[*] Recovery sequence initiated. Restoring state from safe baseline snapshot.")
-            elif cmd.lower() == 'status':
-                print(f"Current Engine State: {state.recommended_action} | Execution Stack: {state.execution_status}")
-            else:
-                # Direct analytical conversation
-                sys = "You are Argus Sentinel, an autonomous security node. Answer the analyst's questions directly based on threat state."
-                user_context = f"Incident State: {json.dumps(state.extracted_indicators)}. Analyst Question: {cmd}"
-                print(self._query_engine(sys, user_context))
 
 if __name__ == "__main__":
-    engine = ArgusEngine()
-    # Continuous active scanning validation stub
-    mock_ingest_payload = {
-        "event_source": "Perimeter-IDS",
-        "message": "Exploit attempt payload matched CVE-2024-3094 injection",
-        "src_ip": "203.0.113.195",
-        "dest_host": "production-database-cluster-01",
-        "severity": "critical"
-    }
-    incident_state = engine.execute_analysis_loop(mock_ingest_payload)
-    
-    # Enter collaborative terminal interface if run interactively
-    if sys.stdin.isatty():
-        engine.run_interactive_console(incident_state)
-
+    raise SystemExit(main())

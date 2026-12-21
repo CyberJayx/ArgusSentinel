@@ -1,23 +1,86 @@
-# Argus Sentinel
+# ArgusSentinel - SOC alert triage queue
 
-Argus Sentinel is a platform-agnostic, low-profile, autonomous incident response and triage framework. It operates as an automated first line of defense to analyze incoming event streams, deduce threat origin mechanics, deploy containment vectors, execute emergency backups, and alert human analysts across out-of-band communication pipelines.
+By **Cyberjay**. Ingests alert JSON (SIEM/IDS/EDR style), normalises and deduplicates it by fingerprint, scores priority (P1-P4 with SLA) from severity + asset criticality + signature, maps likely MITRE ATT&CK techniques, and emits a triage queue with recommended next actions. **No autonomous containment, no AI calls, no notification blasting** - decisions stay with the analyst; this makes the queue legible so the decision is fast and documented.
 
-## Core Features
-*   **Decoupled Architecture:** Integrates with any modern security stack (Wazuh, Elastic, Splunk, Palo Alto, Fortinet, CrowdStrike) using custom integration functions.
-*   **Operational Stealth:** Runs entirely on an outbound pull-based client loop. No open listening ports or dashboards to be discovered by unauthorized network exploration.
-*   **Automated Blast-Radius Mitigation:** Configurable protection for critical infrastructure assets, triggering automatic snapshot isolation and database safety backups.
-*   **Collaborative Analyst Terminal:** Native interactive console mode enabling human analysts to converse with the tool, isolate root cause vectors, and command recovery actions.
-*   **Multi-Channel Broadcasting:** Full built-in notification dispatch supporting WhatsApp Business Cloud API, Gmail/SMTP, Slack Webhooks, Discord Webhooks, and Telegram Bots.
+Stdlib-only Python 3.11+, fully offline, synthetic sample data only.
+A single-file offline UI lives at `ui/index.html` - sample queue with priority filtering.
 
-## Setup & Deployment Instructions
+## Quick start
 
-### Prerequisites
-*   Python 3.10 or higher
-*   Dependencies: `pip install requests python-dotenv`
-
-### Installation Step-by-Step
-
-1. **Clone the repository locally:**
 ```bash
-   git clone [https://github.com/YOUR_USERNAME/argus-sentinel.git](https://github.com/YOUR_USERNAME/argus-sentinel.git)
-   cd argus-sentinel
+python3 argus_sentinel.py --demo
+python3 argus_sentinel.py --alerts samples/alerts.json --config samples/config.json
+python3 argus_sentinel.py --alerts alerts.json --json
+```
+
+## Demo (real output)
+
+```text
+$ python3 argus_sentinel.py --demo
+ArgusSentinel triage queue: 5 unique alert(s) from 6 received (1 duplicate(s) collapsed)
+Priorities: P1=2, P2=0, P3=2, P4=1
+
+[P1] score 80/100 SLA 30m - Ransomware note dropped + shadow copy deletion
+     severity=critical asset=file-server-01 (critical) src=203.0.113.44 fp=92dbf2e10853
+     MITRE: T1486 Data Encrypted for Impact
+     Next (human-approved): Isolate host (analyst-approved), preserve image, check backups
+
+[P1] score 73/100 SLA 30m x2 - Brute force credential attack on VPN gateway
+     severity=high asset=vpn-gateway (critical) src=198.51.100.23 fp=9405692daa2b
+     MITRE: T1110 Brute Force
+     Next (human-approved): Check lockouts/MFA, review successful logons from source
+
+[P3] score 40/100 SLA 480m - Encoded PowerShell execution
+     severity=high asset=ws-analyst-07 (standard) src=- fp=7ad416b6e2e5
+     MITRE: T1059.001 PowerShell
+     Next (human-approved): Capture full command line, check parent process and user
+
+[P3] score 33/100 SLA 480m - Phishing email reported by user
+     severity=medium asset=mail-gateway (standard) src=192.0.2.15 fp=75378a73d464
+     MITRE: T1566 Phishing
+     Next (human-approved): Pull message, search mailbox for other recipients, block sender domain
+
+[P4] score 23/100 SLA 1440m - Port scan from internal lab range
+     severity=low asset=lab-switch (standard) src=10.0.5.9 fp=6b388cd8fcd5
+     MITRE: T1046 Network Service Discovery
+     Next (human-approved): Confirm authorised scanning; otherwise hunt source host
+
+No automated containment was performed. Actions above require analyst approval.
+```
+
+## MITRE ATT&CK mapping
+
+| Technique | Where it applies |
+|---|---|
+| Data Encrypted for Impact (T1486) | Ransomware signatures |
+| Brute Force (T1110) | Credential attacks |
+| PowerShell (T1059.001) | Encoded execution |
+| Phishing (T1566) | Reported phish |
+| Network Service Discovery (T1046) | Scanning |
+
+## Tests
+
+```bash
+pip install pytest
+python -m pytest tests -q   # 12 tests
+```
+
+CI runs the suite on Python 3.11 and 3.12 (`.github/workflows/tests.yml`).
+
+## Limitations
+
+- Keyword signature mapping is a starting point, not ground truth - unmapped alerts say so.
+- Scoring weights are transparent defaults; tune them to your environment and document changes.
+- Deduplication is exact-fingerprint; near-duplicate correlation belongs in the SIEM/SOAR.
+
+## Roadmap
+
+- CSV/ECS alert ingestion alongside JSON.
+- Analyst disposition feedback loop (true/false positive) to recalibrate weights.
+- Shift-handover report export (Markdown).
+
+## Safety
+
+Defensive use on systems/data you own or are authorised to analyse.
+No network calls, no active scanning, no automated containment.
+See `SECURITY.md`.
