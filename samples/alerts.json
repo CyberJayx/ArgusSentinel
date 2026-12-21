@@ -1,0 +1,38 @@
+[
+  {
+    "signature": "Ransomware note dropped + shadow copy deletion",
+    "severity": "critical",
+    "src_ip": "203.0.113.44",
+    "dest_host": "file-server-01"
+  },
+  {
+    "signature": "Brute force credential attack on VPN gateway",
+    "severity": "high",
+    "src_ip": "198.51.100.23",
+    "dest_host": "vpn-gateway"
+  },
+  {
+    "signature": "Brute force credential attack on VPN gateway",
+    "severity": "high",
+    "src_ip": "198.51.100.23",
+    "dest_host": "vpn-gateway"
+  },
+  {
+    "signature": "Encoded PowerShell execution",
+    "severity": "high",
+    "src_ip": "",
+    "dest_host": "ws-analyst-07"
+  },
+  {
+    "signature": "Phishing email reported by user",
+    "severity": "medium",
+    "src_ip": "192.0.2.15",
+    "dest_host": "mail-gateway"
+  },
+  {
+    "signature": "Port scan from internal lab range",
+    "severity": "low",
+    "src_ip": "10.0.5.9",
+    "dest_host": "lab-switch"
+  }
+]

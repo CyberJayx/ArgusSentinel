@@ -1,0 +1,7 @@
+{
+  "critical_assets": [
+    "file-server",
+    "vpn-gateway",
+    "production-database"
+  ]
+}
