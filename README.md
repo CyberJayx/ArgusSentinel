@@ -57,12 +57,14 @@ No automated containment was performed. Actions above require analyst approval.
 | PowerShell (T1059.001) | Encoded execution |
 | Phishing (T1566) | Reported phish |
 | Network Service Discovery (T1046) | Scanning |
+| Exploit Public-Facing Application (T1190) | Auth bypass, missing authentication, SQL/command injection, path traversal (KEV-style edge/app flaws) |
+| Default Accounts (T1078.001) | Hard-coded/default credentials in appliances |
 
 ## Tests
 
 ```bash
 pip install pytest
-python -m pytest tests -q   # 12 tests
+python -m pytest tests -q   # 14 tests
 ```
 
 CI runs the suite on Python 3.11 and 3.12 (`.github/workflows/tests.yml`).
