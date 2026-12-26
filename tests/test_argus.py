@@ -40,3 +40,14 @@ def test_kev_edge_auth_mappings():
     assert a.mitre.startswith("T1190")
     b=normalise({"signature":"Hard-coded credentials in appliance","severity":"high"},[])
     assert b.mitre.startswith("T1078.001")
+def test_kev_dec23_injection_and_missing_auth_mappings():
+    for sig in ("Missing authentication for critical function in media server",
+                "SQL injection attempt against public web app",
+                "OS command injection via upload handler",
+                "Path traversal probe on edge appliance"):
+        a=normalise({"signature":sig,"severity":"critical"},[])
+        assert a.mitre.startswith("T1190"), sig
+        assert "KEV" in a.recommended_action
+def test_injection_mapping_beats_generic_credential_keyword():
+    a=normalise({"signature":"SQL injection dumping credential table","severity":"high"},[])
+    assert a.mitre.startswith("T1190")
